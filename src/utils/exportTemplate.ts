@@ -81,11 +81,28 @@ export function generateModernDropInHtml(): string {
     <div class="card">
       <div class="mic-section">
         <canvas id="waveform"></canvas>
-        <button id="mic" class="mic-button" type="button">
-          <span style="font-size:1.8rem">🎤</span>
-          <span id="micLabel">Maintenir</span>
-        </button>
-        <div style="font-size:0.8rem; color:var(--text-muted)">Maintenez pour parler, relâchez pour transcrire</div>
+        
+        <!-- État 1 : Bouton Parler initial -->
+        <div id="idleMicBox" style="display:flex; flex-direction:column; align-items:center;">
+          <button id="mic" class="mic-button" type="button">
+            <span style="font-size:1.8rem">🎤</span>
+            <span id="micLabel">PARLER</span>
+          </button>
+          <div style="font-size:0.8rem; color:var(--text-muted); margin-top:8px;">Cliquez pour parler (options Pause & Arrêt)</div>
+        </div>
+
+        <!-- État 2 : Contrôles actifs Pause et Arrêt -->
+        <div id="activeMicBox" style="display:none; flex-direction:column; align-items:center; width:100%; gap:12px;">
+          <div style="font-size:0.85rem; font-weight:600; color:#38bdf8; display:flex; align-items:center; gap:6px;">
+            <span style="width:8px; height:8px; border-radius:50%; background:#ef4444;" id="recDot"></span>
+            <span id="recStatusLabel">ÉCOUTE EN COURS</span>
+          </div>
+          <div class="btn-row" style="width:100%; max-width:340px;">
+            <button id="pauseBtn" class="btn" style="background:#f59e0b; color:#090d16;" type="button">⏸ Pause</button>
+            <button id="stopRecBtn" class="btn" style="background:#ef4444; color:#fff;" type="button">⏹ Arrêt</button>
+          </div>
+          <button id="cancelRecBtn" type="button" style="background:transparent; border:none; color:var(--text-muted); font-size:0.75rem; cursor:pointer;">Annuler sans transcrire</button>
+        </div>
       </div>
 
       <div class="input-group" style="margin-top:8px;">
@@ -199,25 +216,60 @@ export function generateModernDropInHtml(): string {
         source.connect(analyser);
         analyser.connect(scriptProcessor);
         scriptProcessor.connect(audioCtx.destination);
+        let isPaused = false;
         scriptProcessor.onaudioprocess = e => {
-          if (!isRecording) return;
+          if (!isRecording || isPaused) return;
           const input = e.inputBuffer.getChannelData(0);
           for (let i = 0; i < input.length; i++) pcmData.push(input[i]);
         };
         isRecording = true;
-        mic.classList.add('recording');
-        micLabel.textContent = 'Enregistrement...';
-        statusEl.textContent = 'Écoute en cours...';
+        $('idleMicBox').style.display = 'none';
+        $('activeMicBox').style.display = 'flex';
+        $('recDot').style.background = '#ef4444';
+        $('recStatusLabel').textContent = 'ÉCOUTE EN COURS';
+        $('pauseBtn').textContent = '⏸ Pause';
+        statusEl.textContent = 'Écoute en cours... Parlez librement.';
       } catch (err) {
         statusEl.textContent = 'Erreur micro : ' + err.message;
       }
     }
 
+    function togglePause() {
+      if (!isRecording) return;
+      isPaused = !isPaused;
+      if (isPaused) {
+        if (audioCtx && audioCtx.state === 'running') audioCtx.suspend();
+        $('recDot').style.background = '#f59e0b';
+        $('recStatusLabel').textContent = 'MICRO EN PAUSE';
+        $('pauseBtn').textContent = '▶ Reprendre';
+        statusEl.textContent = 'Enregistrement en pause.';
+      } else {
+        if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+        $('recDot').style.background = '#ef4444';
+        $('recStatusLabel').textContent = 'ÉCOUTE EN COURS';
+        $('pauseBtn').textContent = '⏸ Pause';
+        statusEl.textContent = 'Écoute reprise...';
+      }
+    }
+
+    function cancelRecording() {
+      if (!isRecording) return;
+      isRecording = false;
+      isPaused = false;
+      $('idleMicBox').style.display = 'flex';
+      $('activeMicBox').style.display = 'none';
+      if (micStream) micStream.getTracks().forEach(t => t.stop());
+      if (audioCtx) audioCtx.close();
+      pcmData = [];
+      statusEl.textContent = 'Enregistrement annulé.';
+    }
+
     async function stopRecording() {
       if (!isRecording) return;
       isRecording = false;
-      mic.classList.remove('recording');
-      micLabel.textContent = 'Traitement...';
+      isPaused = false;
+      $('idleMicBox').style.display = 'flex';
+      $('activeMicBox').style.display = 'none';
       statusEl.textContent = 'Transcription Whisper en cours...';
       if (micStream) micStream.getTracks().forEach(t => t.stop());
       if (audioCtx) audioCtx.close();
@@ -227,9 +279,10 @@ export function generateModernDropInHtml(): string {
       uploadAudio(wavBlob);
     }
 
-    mic.addEventListener('pointerdown', startRecording);
-    mic.addEventListener('pointerup', stopRecording);
-    mic.addEventListener('pointerleave', () => { if (isRecording) stopRecording(); });
+    mic.addEventListener('click', startRecording);
+    $('pauseBtn').addEventListener('click', togglePause);
+    $('stopRecBtn').addEventListener('click', stopRecording);
+    $('cancelRecBtn').addEventListener('click', cancelRecording);
 
     function downsample(buf, inRate) {
       if (inRate === TARGET_RATE) return buf;

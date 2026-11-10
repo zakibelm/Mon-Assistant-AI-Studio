@@ -5,6 +5,7 @@ import {
   Volume2,
   VolumeX,
   Play,
+  Pause,
   RotateCcw,
   CheckCircle2,
   AlertTriangle,
@@ -50,6 +51,8 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
 }) => {
   const [transcript, setTranscript] = useState('');
   const [isRecording, setIsRecording] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [recordingDuration, setRecordingDuration] = useState(0);
   const [handsFreeMode, setHandsFreeMode] = useState(false);
   const [bearerToken, setBearerToken] = useState('demo-session-token-9981');
   const [intent, setIntent] = useState<IntentResult | null>(null);
@@ -61,6 +64,33 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const pcmChunksRef = useRef<number[]>([]);
   const animationFrameRef = useRef<number | null>(null);
+  const isRecordingRef = useRef(false);
+  const isPausedRef = useRef(false);
+
+  // Sync refs for audio processor
+  useEffect(() => {
+    isRecordingRef.current = isRecording;
+    isPausedRef.current = isPaused;
+  }, [isRecording, isPaused]);
+
+  // Recording duration timer
+  useEffect(() => {
+    let timer: NodeJS.Timeout | null = null;
+    if (isRecording && !isPaused) {
+      timer = setInterval(() => {
+        setRecordingDuration((prev) => prev + 1);
+      }, 1000);
+    }
+    return () => {
+      if (timer) clearInterval(timer);
+    };
+  }, [isRecording, isPaused]);
+
+  const formatTime = (secs: number) => {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+  };
 
   // Evaluate intent whenever transcript changes
   useEffect(() => {
@@ -141,6 +171,8 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
   const startRecording = async () => {
     if (isRecording) return;
     pcmChunksRef.current = [];
+    setRecordingDuration(0);
+    setIsPaused(false);
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -159,6 +191,7 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
 
       const processor = audioCtx.createScriptProcessor(4096, 1, 1);
       processor.onaudioprocess = (e) => {
+        if (!isRecordingRef.current || isPausedRef.current) return;
         const channelData = e.inputBuffer.getChannelData(0);
         for (let i = 0; i < channelData.length; i++) {
           pcmChunksRef.current.push(channelData[i]);
@@ -177,11 +210,46 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
     }
   };
 
+  const togglePause = () => {
+    if (!isRecording) return;
+    if (isPaused) {
+      if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+        audioContextRef.current.resume().catch(() => {});
+      }
+      setIsPaused(false);
+    } else {
+      if (audioContextRef.current && audioContextRef.current.state === 'running') {
+        audioContextRef.current.suspend().catch(() => {});
+      }
+      setIsPaused(true);
+      setAudioLevel(0);
+    }
+  };
+
+  const cancelRecording = () => {
+    setIsRecording(false);
+    setIsPaused(false);
+    setAudioLevel(0);
+    setRecordingDuration(0);
+
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+    if (audioContextRef.current) {
+      audioContextRef.current.close().catch(() => {});
+      audioContextRef.current = null;
+    }
+    pcmChunksRef.current = [];
+  };
+
   // Stop recording & transcribe
   const stopRecording = () => {
     if (!isRecording) return;
     setIsRecording(false);
+    setIsPaused(false);
     setAudioLevel(0);
+    setRecordingDuration(0);
 
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((track) => track.stop());
@@ -308,39 +376,72 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
             />
           </div>
 
-          {/* Push-to-Talk Big Button */}
-          <div className="relative my-2 flex flex-col items-center">
-            {/* Pulse rings when recording */}
-            {isRecording && (
-              <>
-                <div className="absolute -inset-4 rounded-full bg-red-500/20 animate-ping"></div>
-                <div className="absolute -inset-2 rounded-full bg-red-500/30 animate-pulse"></div>
-              </>
-            )}
+          {/* Bouton Parler (Inactif) vs Contrôles Pause / Arrêt (Actif) */}
+          {!isRecording ? (
+            <div className="relative my-3 flex flex-col items-center">
+              <button
+                onClick={startRecording}
+                className="w-36 h-36 rounded-full flex flex-col items-center justify-center gap-2 font-bold text-base bg-gradient-to-b from-blue-600 via-indigo-600 to-blue-800 text-white hover:scale-105 shadow-2xl shadow-blue-600/40 hover:shadow-blue-500/60 ring-4 ring-blue-400/20 transition-all select-none cursor-pointer"
+                title="Cliquez une fois pour commencer à parler"
+              >
+                <Mic className="w-10 h-10" />
+                <span className="text-xs tracking-wider uppercase font-semibold">PARLER</span>
+              </button>
 
-            <button
-              onMouseDown={startRecording}
-              onMouseUp={stopRecording}
-              onTouchStart={startRecording}
-              onTouchEnd={stopRecording}
-              className={`w-36 h-36 rounded-full flex flex-col items-center justify-center gap-2 font-bold text-base transition-all duration-200 select-none cursor-pointer shadow-2xl ${
-                isRecording
-                  ? 'bg-gradient-to-b from-red-500 to-rose-700 text-white scale-95 shadow-red-500/50 ring-4 ring-red-400/30'
-                  : 'bg-gradient-to-b from-blue-600 via-indigo-600 to-blue-800 text-white hover:scale-105 shadow-blue-600/40 hover:shadow-blue-500/60 ring-2 ring-blue-400/20'
-              }`}
-            >
-              <Mic className={`w-9 h-9 ${isRecording ? 'animate-bounce' : ''}`} />
-              <span className="text-xs tracking-wider uppercase font-semibold">
-                {isRecording ? 'ÉCOUTE...' : 'MAINTENIR'}
-              </span>
-            </button>
-          </div>
+              <p className="text-xs text-slate-400 mt-4 text-center">
+                Cliquez sur <strong>« Parler »</strong> pour démarrer l'écoute (plus besoin de maintenir appuyé).
+              </p>
+            </div>
+          ) : (
+            <div className="relative my-3 w-full max-w-sm flex flex-col items-center animate-in fade-in zoom-in-95 duration-150">
+              {/* Statut & Chronomètre */}
+              <div className="flex items-center gap-2 mb-4 bg-slate-950 px-4 py-1.5 rounded-full border border-slate-800 font-mono text-xs text-slate-300 shadow-inner">
+                <span
+                  className={`w-2.5 h-2.5 rounded-full ${
+                    isPaused ? 'bg-amber-400' : 'bg-red-500 animate-ping'
+                  }`}
+                ></span>
+                <span className="font-bold text-white tracking-wide">
+                  {isPaused ? 'MICRO EN PAUSE' : 'ÉCOUTE EN COURS'} : {formatTime(recordingDuration)}
+                </span>
+              </div>
 
-          <p className="text-xs text-slate-400 mt-4 text-center">
-            {isRecording
-              ? 'Parlez maintenant, relâchez pour transcrire via Whisper...'
-              : 'Maintenez le bouton enfoncé ou cliquez sur les exemples ci-dessous'}
-          </p>
+              {/* Ligne des options : PAUSE & ARRÊT */}
+              <div className="flex items-center justify-center gap-3 w-full">
+                {/* Option 1: Bouton Pause / Reprendre */}
+                <button
+                  onClick={togglePause}
+                  className={`flex-1 py-3.5 px-4 rounded-2xl flex flex-col items-center justify-center gap-1 font-bold text-xs transition-all shadow-xl cursor-pointer ${
+                    isPaused
+                      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 ring-2 ring-amber-300'
+                      : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/40'
+                  }`}
+                  title={isPaused ? 'Reprendre l’enregistrement' : 'Mettre l’enregistrement en pause'}
+                >
+                  {isPaused ? <Play className="w-5 h-5 fill-current" /> : <Pause className="w-5 h-5" />}
+                  <span>{isPaused ? 'REPRENDRE' : 'PAUSE'}</span>
+                </button>
+
+                {/* Option 2: Bouton Arrêt & Analyser */}
+                <button
+                  onClick={stopRecording}
+                  className="flex-1 py-3.5 px-4 rounded-2xl flex flex-col items-center justify-center gap-1 font-bold text-xs bg-gradient-to-b from-red-500 to-rose-700 hover:from-red-600 hover:to-rose-800 text-white shadow-xl shadow-red-500/40 ring-2 ring-red-400/40 transition-all cursor-pointer"
+                  title="Arrêter l’enregistrement et lancer la transcription Whisper"
+                >
+                  <Square className="w-5 h-5 fill-current" />
+                  <span>ARRÊT</span>
+                </button>
+              </div>
+
+              {/* Option 3: Annuler sans transcrire */}
+              <button
+                onClick={cancelRecording}
+                className="mt-3 text-[11px] text-slate-500 hover:text-slate-300 transition"
+              >
+                Annuler l'enregistrement
+              </button>
+            </div>
+          )}
 
           {/* Quick presets */}
           <div className="w-full mt-5 pt-4 border-t border-slate-800 flex flex-wrap gap-2 justify-center">
