@@ -1,6 +1,7 @@
 import React from 'react';
 import { Smartphone, Mic, ShieldAlert, Cpu, BarChart3, Download, ExternalLink, Sparkles } from 'lucide-react';
 import { DeviceInfo } from '../types/assistant';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderProps {
   activeTab: 'voice' | 'mirror' | 'gemini' | 'policy' | 'helper' | 'benchmarks';
@@ -54,6 +55,9 @@ export const Header: React.FC<HeaderProps> = ({
               <Download className="w-3.5 h-3.5 text-cyan-400" />
               <span>APK Helper (37 Ko)</span>
             </a>
+
+            {/* In-app PWA install button */}
+            <PWAInstallButton />
 
             {/* Export web drop-in button */}
             <button

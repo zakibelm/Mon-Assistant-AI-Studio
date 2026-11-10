@@ -8,6 +8,7 @@ import { BenchmarkExplorer } from './components/BenchmarkExplorer';
 import { PinModal } from './components/PinModal';
 import { ExportModal } from './components/ExportModal';
 import { GeminiConnector } from './components/GeminiConnector';
+import { OfflineIndicator } from './components/OfflineIndicator';
 
 import {
   DeviceInfo,
@@ -264,6 +265,9 @@ export default function App() {
         isOpen={isExportModalOpen}
         onClose={() => setIsExportModalOpen(false)}
       />
+
+      {/* Offline Status Toast */}
+      <OfflineIndicator />
     </div>
   );
 }
