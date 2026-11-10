@@ -1,0 +1,6 @@
+{
+  "name": "Mon-Assistant Pro — Console Vocale & Automatisation Android",
+  "description": "Suite de production pour Mon-Assistant et Artemis : commande vocale Whisper STT, synthèse TTS, miroir Android interactif, inspecteur d'accessibilité et garde-fous de sécurité.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
