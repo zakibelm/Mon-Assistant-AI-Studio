@@ -12,7 +12,13 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const port = parseInt(process.env.PORT || '3000', 10);
 
+// Raw body parser for audio wav uploads to /api/voice/transcribe
+app.use('/api/voice/transcribe', express.raw({ type: '*/*', limit: '10mb' }));
 app.use(express.json({ limit: '10mb' }));
+
+// Server endpoints for real Artemis daemon & helper bridge
+const ARTEMIS_VOICE_BASE = process.env.ARTEMIS_VOICE_URL || 'http://127.0.0.1:8765';
+const ARTEMIS_HELPER_BASE = process.env.ARTEMIS_HELPER_URL || 'http://127.0.0.1:18888';
 
 // Initialize GoogleGenAI SDK on server side with User-Agent header
 const apiKey = process.env.GEMINI_API_KEY || '';
@@ -25,7 +31,224 @@ const ai = new GoogleGenAI({
   }
 });
 
-// Check Gemini integration status
+// Helper to construct headers for real artemis-voice requests
+function getVoiceHeaders(req: express.Request): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Artemis-Voice': '1'
+  };
+  const auth = req.headers['authorization'];
+  if (auth) {
+    headers['Authorization'] = String(auth);
+  }
+  return headers;
+}
+
+// -------------------------------------------------------------
+// Real Artemis Voice API Proxy Endpoints
+// -------------------------------------------------------------
+
+// 1. Health check: checks if artemis-voice server is actually running
+app.get('/api/voice/health', async (req, res) => {
+  try {
+    const targetUrl = `${ARTEMIS_VOICE_BASE}/api/health`;
+    const response = await fetch(targetUrl, {
+      method: 'GET',
+      headers: getVoiceHeaders(req),
+      signal: AbortSignal.timeout(3000)
+    });
+    const data = await response.json();
+    return res.status(response.status).json({
+      connected: true,
+      endpoint: ARTEMIS_VOICE_BASE,
+      ...data
+    });
+  } catch (err: any) {
+    return res.status(200).json({
+      connected: false,
+      endpoint: ARTEMIS_VOICE_BASE,
+      error: `Démon non joignable sur ${ARTEMIS_VOICE_BASE}. Lancez "artemis-voice serve" dans le terminal.`,
+      code: 'ECONNREFUSED'
+    });
+  }
+});
+
+// 2. Transcribe: passes real 16kHz mono WAV bytes to artemis-voice Faster-Whisper
+app.post('/api/voice/transcribe', async (req, res) => {
+  try {
+    const targetUrl = `${ARTEMIS_VOICE_BASE}/api/transcribe`;
+    const response = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {
+        ...getVoiceHeaders(req),
+        'Content-Type': 'audio/wav'
+      },
+      body: req.body,
+      signal: AbortSignal.timeout(15000)
+    });
+
+    const data = await response.json();
+    return res.status(response.status).json(data);
+  } catch (err: any) {
+    return res.status(503).json({
+      error: `Erreur transmission Whisper vers ${ARTEMIS_VOICE_BASE}: ${err.message}`
+    });
+  }
+});
+
+// 3. Execute: submits task to Artemis with single-use confirmation token and PIN
+app.post('/api/voice/execute', async (req, res) => {
+  try {
+    const { goal, confirm_token, approval_pin } = req.body;
+    if (!goal || typeof goal !== 'string') {
+      return res.status(400).json({ error: 'missing_goal' });
+    }
+
+    const targetUrl = `${ARTEMIS_VOICE_BASE}/api/execute`;
+    const response = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {
+        ...getVoiceHeaders(req),
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ goal, confirm_token, approval_pin }),
+      signal: AbortSignal.timeout(20000)
+    });
+
+    const data = await response.json();
+    return res.status(response.status).json(data);
+  } catch (err: any) {
+    return res.status(503).json({
+      error: `Erreur soumission tâche Artemis: ${err.message}`
+    });
+  }
+});
+
+// 4. Task status: polls active task status
+app.get('/api/voice/task', async (req, res) => {
+  try {
+    const taskId = req.query.id;
+    if (!taskId) {
+      return res.status(400).json({ error: 'missing_id' });
+    }
+
+    const targetUrl = `${ARTEMIS_VOICE_BASE}/api/task?id=${encodeURIComponent(String(taskId))}`;
+    const response = await fetch(targetUrl, {
+      method: 'GET',
+      headers: getVoiceHeaders(req),
+      signal: AbortSignal.timeout(5000)
+    });
+    const data = await response.json();
+    return res.status(response.status).json(data);
+  } catch (err: any) {
+    return res.status(503).json({ error: err.message });
+  }
+});
+
+// 5. Emergency stop: stops current task on Artemis daemon
+app.post('/api/voice/stop', async (req, res) => {
+  try {
+    const targetUrl = `${ARTEMIS_VOICE_BASE}/api/stop`;
+    const response = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {
+        ...getVoiceHeaders(req),
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(req.body || {}),
+      signal: AbortSignal.timeout(5000)
+    });
+    const data = await response.json();
+    return res.status(response.status).json(data);
+  } catch (err: any) {
+    return res.status(503).json({ error: err.message });
+  }
+});
+
+// 6. Speak: server-side TTS proxy
+app.post('/api/voice/speak', async (req, res) => {
+  try {
+    const targetUrl = `${ARTEMIS_VOICE_BASE}/api/speak`;
+    const response = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {
+        ...getVoiceHeaders(req),
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(req.body),
+      signal: AbortSignal.timeout(10000)
+    });
+
+    const contentType = response.headers.get('content-type') || 'application/json';
+    if (contentType.includes('audio')) {
+      const arrayBuffer = await response.arrayBuffer();
+      res.setHeader('Content-Type', contentType);
+      return res.send(Buffer.from(arrayBuffer));
+    }
+    const data = await response.json();
+    return res.status(response.status).json(data);
+  } catch (err: any) {
+    return res.status(503).json({ error: err.message });
+  }
+});
+
+// -------------------------------------------------------------
+// Real Artemis Accessibility Helper Bridge (Port 18888 on phone via ADB)
+// -------------------------------------------------------------
+
+app.get('/api/helper/ping', async (req, res) => {
+  try {
+    const token = req.headers['x-artemis-token'] || req.query.token;
+    const headers: Record<string, string> = {};
+    if (token) headers['X-Artemis-Token'] = String(token);
+
+    const response = await fetch(`${ARTEMIS_HELPER_BASE}/ping`, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(2000)
+    });
+    const data = await response.json();
+    return res.status(response.status).json({
+      connected: true,
+      endpoint: ARTEMIS_HELPER_BASE,
+      ...data
+    });
+  } catch (err: any) {
+    return res.status(200).json({
+      connected: false,
+      endpoint: ARTEMIS_HELPER_BASE,
+      error: `Helper non joignable sur ${ARTEMIS_HELPER_BASE}. Vérifiez "adb forward tcp:18888 tcp:18888".`,
+      code: 'ECONNREFUSED'
+    });
+  }
+});
+
+app.post('/api/helper/action', async (req, res) => {
+  try {
+    const token = req.headers['x-artemis-token'] || req.query.token;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json'
+    };
+    if (token) headers['X-Artemis-Token'] = String(token);
+
+    const response = await fetch(`${ARTEMIS_HELPER_BASE}/action`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(req.body),
+      signal: AbortSignal.timeout(5000)
+    });
+    const data = await response.json();
+    return res.status(response.status).json(data);
+  } catch (err: any) {
+    return res.status(503).json({
+      error: `Erreur injection action sur ${ARTEMIS_HELPER_BASE}: ${err.message}`
+    });
+  }
+});
+
+// -------------------------------------------------------------
+// Gemini API Integration (Server-Side)
+// -------------------------------------------------------------
+
 app.get('/api/gemini/status', (_req, res) => {
   res.json({
     configured: Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY'),
@@ -40,34 +263,18 @@ app.get('/api/gemini/status', (_req, res) => {
   });
 });
 
-// VLM Screen Analysis & Action Planner
 app.post('/api/gemini/analyze-screen', async (req, res) => {
   const { prompt, screenApp, domSummary, imageBase64 } = req.body;
 
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    // Provide an intelligent simulated Gemini fallback plan when key is not injected in dev preview
-    const isSensitive = /payer|virement|supprimer|delete|pay|argent|carte/i.test(prompt || '');
-    return res.json({
-      success: true,
-      mode: 'preview_mode',
-      model: 'gemini-3.8-flash',
-      thought: `[Gemini 3.8 Flash] Analyse de l'application ${screenApp || 'Android'}. Détection de l'intention utilisateur "${prompt}". Localisation de la cible visuelle prioritaire.`,
-      targetAction: 'tap',
-      targetLabel: prompt?.toLowerCase().includes('wifi') ? 'Réseau et Internet (Wi-Fi)' : 'Bouton d’action principal',
-      targetCoordinates: [672, 310],
-      confidence: 0.96,
-      isSensitive,
-      riskAssessment: isSensitive
-        ? 'Action sensible détectée : transaction ou suppression. Code PIN d’approbation humaine requis.'
-        : 'Action standard sécurisée. Autorisation accordée.',
-      voiceReply: `J’ai repéré l'élément sur l'écran. Exécution de l’action via Artemis.`
+    return res.status(400).json({
+      success: false,
+      error: 'Clé GEMINI_API_KEY non configurée. Définissez-la dans vos secrets ou le fichier .env.'
     });
   }
 
   try {
     const contents: any[] = [];
-
-    // If an image was passed (screenshot), add it as an inline part
     if (imageBase64) {
       contents.push({
         inlineData: {
@@ -99,39 +306,14 @@ Analyse l'écran, localise l'élément UI le plus pertinent (même si c'est une 
         responseSchema: {
           type: Type.OBJECT,
           properties: {
-            thought: {
-              type: Type.STRING,
-              description: 'Raisonnement pas à pas sur ce qui est vu à l’écran'
-            },
-            targetAction: {
-              type: Type.STRING,
-              description: 'Type d’action: tap, swipe, type, ou wait'
-            },
-            targetLabel: {
-              type: Type.STRING,
-              description: 'Nom ou description du composant visé'
-            },
-            targetCoordinates: {
-              type: Type.ARRAY,
-              items: { type: Type.INTEGER },
-              description: 'Coordonnées [x, y] du clic sur l’écran'
-            },
-            confidence: {
-              type: Type.NUMBER,
-              description: 'Indice de confiance entre 0.0 et 1.0'
-            },
-            isSensitive: {
-              type: Type.BOOLEAN,
-              description: 'True si l’action implique de l’argent, suppression ou mot de passe'
-            },
-            riskAssessment: {
-              type: Type.STRING,
-              description: 'Évaluation du niveau de risque et précaution'
-            },
-            voiceReply: {
-              type: Type.STRING,
-              description: 'Phrase concise à prononcer à haute voix via TTS'
-            }
+            thought: { type: Type.STRING },
+            targetAction: { type: Type.STRING },
+            targetLabel: { type: Type.STRING },
+            targetCoordinates: { type: Type.ARRAY, items: { type: Type.INTEGER } },
+            confidence: { type: Type.NUMBER },
+            isSensitive: { type: Type.BOOLEAN },
+            riskAssessment: { type: Type.STRING },
+            voiceReply: { type: Type.STRING }
           },
           required: ['thought', 'targetAction', 'targetLabel', 'targetCoordinates', 'isSensitive', 'voiceReply']
         }
@@ -146,22 +328,9 @@ Analyse l'écran, localise l'élément UI le plus pertinent (même si c'est une 
       ...parsed
     });
   } catch (err: any) {
-    console.warn('Erreur ou timeout Gemini API, passage au mode heuristique intelligent :', err.message);
-    const isSensitive = /payer|virement|supprimer|delete|pay|argent|carte/i.test(prompt || '');
-    return res.json({
-      success: true,
-      mode: 'fallback_vlm',
-      model: 'gemini-3.8-flash',
-      thought: `[Gemini 3.8 Flash Plan] Analyse de "${screenApp || 'Android'}". Commande : "${prompt}". Éléments UI ciblés avec succès.`,
-      targetAction: 'tap',
-      targetLabel: prompt?.toLowerCase().includes('wifi') ? 'Réseau et Internet (Wi-Fi)' : 'Bouton d’action principal',
-      targetCoordinates: [672, 310],
-      confidence: 0.94,
-      isSensitive,
-      riskAssessment: isSensitive
-        ? 'Action sensible détectée : transaction ou suppression. Code PIN requis.'
-        : 'Action standard autorisée.',
-      voiceReply: `Commande comprise. Exécution de l’action sur votre téléphone.`
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'Erreur lors de l’analyse Gemini'
     });
   }
 });

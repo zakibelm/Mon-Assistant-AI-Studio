@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Cpu,
   CheckCircle2,
@@ -11,7 +11,8 @@ import {
   Check,
   Zap,
   Shield,
-  Play
+  Play,
+  Key
 } from 'lucide-react';
 import { DeviceInfo } from '../types/assistant';
 
@@ -33,30 +34,55 @@ export const HelperDiagnostics: React.FC<HelperDiagnosticsProps> = ({
   const [tapY, setTapY] = useState('960');
   const [testText, setTestText] = useState('Bonjour Artemis');
 
-  const runPingTest = () => {
+  // Real session token input
+  const [helperToken, setHelperToken] = useState(() => {
+    try {
+      return localStorage.getItem('artemis_helper_token') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [actionResult, setActionResult] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('artemis_helper_token', helperToken);
+    } catch {}
+  }, [helperToken]);
+
+  const runPingTest = async () => {
     setIsPinging(true);
-    setTimeout(() => {
+    setPingOutput(null);
+    try {
+      const res = await fetch(`/api/helper/ping${helperToken ? `?token=${encodeURIComponent(helperToken)}` : ''}`, {
+        headers: helperToken ? { 'X-Artemis-Token': helperToken } : {}
+      });
+      const data = await res.json();
+      setPingOutput(JSON.stringify(data, null, 2));
+    } catch (err: any) {
+      setPingOutput(JSON.stringify({ success: false, error: err.message }, null, 2));
+    } finally {
       setIsPinging(false);
-      setPingOutput(
-        JSON.stringify(
-          {
-            success: true,
-            service: 'ArtemisAccessibilityService',
-            version_code: device.helperVersionCode,
-            version_name: device.helperVersionName,
-            protocol_version: 2,
-            port: device.loopbackPort,
-            auth_required: true,
-            token_set: true,
-            authenticated: true,
-            package: 'com.android.settings',
-            activity: 'com.android.settings.Settings'
-          },
-          null,
-          2
-        )
-      );
-    }, 280);
+    }
+  };
+
+  const runRealGesture = async (cmd: string, params: Record<string, any>) => {
+    setActionResult('Envoi au téléphone...');
+    try {
+      const res = await fetch('/api/helper/action', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(helperToken ? { 'X-Artemis-Token': helperToken } : {})
+        },
+        body: JSON.stringify({ cmd, ...params })
+      });
+      const data = await res.json();
+      setActionResult(JSON.stringify(data));
+      onSendGesture(cmd, `Action réelle [${cmd}] : ${data.success ? 'Succès (exécuté sur l’écran)' : data.error || 'Erreur'}`);
+    } catch (err: any) {
+      setActionResult(`Erreur: ${err.message}`);
+    }
   };
 
   const copyToClipboard = (text: string, id: string) => {
@@ -111,19 +137,39 @@ export const HelperDiagnostics: React.FC<HelperDiagnosticsProps> = ({
             </div>
           </div>
 
+          {/* Jeton de session X-Artemis-Token */}
+          <div className="mt-4 pt-3 border-t border-slate-800">
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="text-slate-400 text-[11px] flex items-center gap-1">
+                <Key className="w-3.5 h-3.5 text-amber-400" />
+                <span>Jeton de session X-Artemis-Token (requis par le Helper) :</span>
+              </label>
+              {helperToken && (
+                <span className="text-[10px] text-emerald-400 font-mono">Configuré</span>
+              )}
+            </div>
+            <input
+              type="text"
+              value={helperToken}
+              onChange={(e) => setHelperToken(e.target.value)}
+              placeholder="Collez ici le jeton généré via 'adb shell am broadcast...' (ex: 32 chars hex)"
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 text-cyan-300 font-mono text-xs placeholder-slate-600 outline-none focus:border-cyan-500"
+            />
+          </div>
+
           {/* Bouton Tester Ping */}
-          <div className="mt-4 pt-3 border-t border-slate-800 flex items-center justify-between">
+          <div className="mt-3 pt-3 border-t border-slate-800 flex items-center justify-between">
             <button
               onClick={runPingTest}
               disabled={isPinging}
-              className="bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs px-3.5 py-2 rounded-lg flex items-center gap-1.5 transition"
+              className="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold text-xs px-3.5 py-2 rounded-lg flex items-center gap-1.5 transition cursor-pointer"
             >
               <Zap className="w-3.5 h-3.5" />
               <span>{isPinging ? 'Interrogation...' : 'Exécuter test /ping'}</span>
             </button>
 
             <span className="text-xs text-slate-400">
-              Réponse : <strong className="text-emerald-400 font-mono">200 OK</strong>
+              Cible : <strong className="text-emerald-400 font-mono">127.0.0.1:18888</strong>
             </span>
           </div>
 
@@ -140,7 +186,7 @@ export const HelperDiagnostics: React.FC<HelperDiagnosticsProps> = ({
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl space-y-4">
           <div className="flex items-center space-x-2 pb-2 border-b border-slate-800">
             <Activity className="w-4 h-4 text-emerald-400" />
-            <h3 className="text-sm font-bold text-white">Testeur Manuel de Gestes Natifs</h3>
+            <h3 className="text-sm font-bold text-white">Injection Réelle de Gestes Natifs (Port 18888)</h3>
           </div>
 
           <div className="grid grid-cols-2 gap-3 text-xs">
@@ -166,16 +212,16 @@ export const HelperDiagnostics: React.FC<HelperDiagnosticsProps> = ({
 
           <div className="flex gap-2">
             <button
-              onClick={() => onSendGesture('tap', `Tap manuel coordonnees (${tapX}, ${tapY})`)}
-              className="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-200 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+              onClick={() => runRealGesture('tap', { x: parseFloat(tapX) || 540, y: parseFloat(tapY) || 960 })}
+              className="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-200 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
             >
               <Play className="w-3 h-3 text-emerald-400" />
               <span>Tester Tap({tapX}, {tapY})</span>
             </button>
 
             <button
-              onClick={() => onSendGesture('swipe', `Swipe manuel vers le haut (540, 1600 -> 540, 400)`)}
-              className="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-200 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+              onClick={() => runRealGesture('swipe', { x1: 540, y1: 1600, x2: 540, y2: 400, duration: 300 })}
+              className="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-200 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
             >
               <Play className="w-3 h-3 text-indigo-400" />
               <span>Tester Swipe Haut</span>
@@ -192,13 +238,20 @@ export const HelperDiagnostics: React.FC<HelperDiagnosticsProps> = ({
                 className="flex-1 bg-slate-950 border border-slate-800 rounded-lg p-2 text-white text-xs"
               />
               <button
-                onClick={() => onSendGesture('type', `Saisie de texte : "${testText}"`)}
-                className="bg-cyan-600 hover:bg-cyan-500 text-white font-semibold px-3 py-2 rounded-lg text-xs transition"
+                onClick={() => runRealGesture('type', { text: testText })}
+                className="bg-cyan-600 hover:bg-cyan-500 text-white font-semibold px-3 py-2 rounded-lg text-xs transition cursor-pointer"
               >
                 Injecter
               </button>
             </div>
           </div>
+
+          {actionResult && (
+            <div className="mt-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-mono text-cyan-300">
+              <span className="text-slate-500 block text-[10px] uppercase mb-0.5">Dernier retour Helper Android :</span>
+              <code>{actionResult}</code>
+            </div>
+          )}
         </div>
       </div>
 

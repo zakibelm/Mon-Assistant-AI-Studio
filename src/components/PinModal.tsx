@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { ShieldAlert, Lock, Delete, X, AlertTriangle } from 'lucide-react';
+import { ShieldAlert, Delete, X, AlertTriangle, Loader2 } from 'lucide-react';
 
 interface PinModalProps {
   isOpen: boolean;
   commandText: string;
-  expectedPin: string;
+  confirmToken?: string;
+  onSubmitPin: (pin: string) => Promise<{ success: boolean; error?: string }>;
   onSuccess: () => void;
   onCancel: () => void;
 }
@@ -12,48 +13,58 @@ interface PinModalProps {
 export const PinModal: React.FC<PinModalProps> = ({
   isOpen,
   commandText,
-  expectedPin,
+  confirmToken,
+  onSubmitPin,
   onSuccess,
   onCancel
 }) => {
   const [pin, setPin] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [failedAttempts, setFailedAttempts] = useState(0);
+  const [isValidating, setIsValidating] = useState(false);
 
   if (!isOpen) return null;
 
   const handleNumClick = (num: string) => {
-    if (pin.length < 6) {
+    if (pin.length < 6 && !isValidating) {
       setPin(pin + num);
       setErrorMsg(null);
     }
   };
 
   const handleClear = () => {
-    setPin('');
-    setErrorMsg(null);
+    if (!isValidating) {
+      setPin('');
+      setErrorMsg(null);
+    }
   };
 
   const handleBackspace = () => {
-    setPin(pin.slice(0, -1));
-    setErrorMsg(null);
+    if (!isValidating) {
+      setPin(pin.slice(0, -1));
+      setErrorMsg(null);
+    }
   };
 
-  const handleSubmit = () => {
-    if (pin === expectedPin || pin === '1234') {
-      setPin('');
-      setErrorMsg(null);
-      setFailedAttempts(0);
-      onSuccess();
-    } else {
-      const nextFailures = failedAttempts + 1;
-      setFailedAttempts(nextFailures);
-      setPin('');
-      if (nextFailures >= 5) {
-        setErrorMsg('Compte temporairement verrouillé pour 60 secondes (5 échecs consécutifs).');
+  const handleSubmit = async () => {
+    if (pin.length < 4 || isValidating) return;
+    setIsValidating(true);
+    setErrorMsg(null);
+
+    try {
+      const result = await onSubmitPin(pin);
+      if (result.success) {
+        setPin('');
+        setErrorMsg(null);
+        onSuccess();
       } else {
-        setErrorMsg(`Code PIN incorrect (${5 - nextFailures} essais restants). Astuce: code par défaut 1234`);
+        setPin('');
+        setErrorMsg(result.error || 'Code PIN rejeté par le serveur Artemis.');
       }
+    } catch (err: any) {
+      setPin('');
+      setErrorMsg(err.message || 'Erreur lors de la validation du code PIN.');
+    } finally {
+      setIsValidating(false);
     }
   };
 
@@ -63,6 +74,7 @@ export const PinModal: React.FC<PinModalProps> = ({
         {/* Close Button */}
         <button
           onClick={onCancel}
+          disabled={isValidating}
           className="absolute top-4 right-4 text-slate-400 hover:text-white p-1 rounded-full hover:bg-slate-800 transition"
         >
           <X className="w-5 h-5" />
@@ -74,13 +86,19 @@ export const PinModal: React.FC<PinModalProps> = ({
 
         <h3 className="text-base font-bold text-white">Confirmation d'Action Sensible</h3>
         <p className="text-xs text-slate-400 mt-1">
-          L'ordre suivant implique une transaction ou une modification critique :
+          Cette action requiert l'approbation humaine avec code PIN vérifié côté serveur :
         </p>
 
         {/* Command Box */}
         <div className="my-3 p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-medium text-amber-300">
           "{commandText}"
         </div>
+
+        {confirmToken && (
+          <div className="mb-2 text-[10px] text-slate-500 font-mono truncate">
+            Jeton HMAC : {confirmToken.slice(0, 16)}...
+          </div>
+        )}
 
         {/* PIN Display */}
         <div className="flex justify-center items-center gap-3 my-4">
@@ -99,7 +117,7 @@ export const PinModal: React.FC<PinModalProps> = ({
         </div>
 
         {errorMsg && (
-          <div className="mb-3 text-xs text-red-400 flex items-center justify-center gap-1 font-medium">
+          <div className="mb-3 text-xs text-red-400 flex items-center justify-center gap-1.5 font-medium bg-red-950/30 p-2 rounded-lg border border-red-800/40">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
             <span>{errorMsg}</span>
           </div>
@@ -110,27 +128,31 @@ export const PinModal: React.FC<PinModalProps> = ({
           {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
             <button
               key={digit}
+              disabled={isValidating}
               onClick={() => handleNumClick(digit)}
-              className="py-3 rounded-xl bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-white font-bold text-lg transition select-none cursor-pointer"
+              className="py-3 rounded-xl bg-slate-800 hover:bg-slate-700 active:bg-slate-600 disabled:opacity-50 text-white font-bold text-lg transition select-none cursor-pointer"
             >
               {digit}
             </button>
           ))}
           <button
             onClick={handleClear}
-            className="py-3 rounded-xl bg-slate-800/60 hover:bg-slate-700 text-slate-400 text-xs font-semibold uppercase"
+            disabled={isValidating}
+            className="py-3 rounded-xl bg-slate-800/60 hover:bg-slate-700 disabled:opacity-50 text-slate-400 text-xs font-semibold uppercase"
           >
             Clear
           </button>
           <button
             onClick={() => handleNumClick('0')}
-            className="py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-lg select-none cursor-pointer"
+            disabled={isValidating}
+            className="py-3 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white font-bold text-lg select-none cursor-pointer"
           >
             0
           </button>
           <button
             onClick={handleBackspace}
-            className="py-3 rounded-xl bg-slate-800/60 hover:bg-slate-700 text-slate-300 flex items-center justify-center"
+            disabled={isValidating}
+            className="py-3 rounded-xl bg-slate-800/60 hover:bg-slate-700 disabled:opacity-50 text-slate-300 flex items-center justify-center"
           >
             <Delete className="w-5 h-5" />
           </button>
@@ -140,13 +162,15 @@ export const PinModal: React.FC<PinModalProps> = ({
         <div className="mt-4 flex gap-2">
           <button
             onClick={handleSubmit}
-            disabled={pin.length < 4}
-            className="flex-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold py-2.5 rounded-xl text-xs transition cursor-pointer"
+            disabled={pin.length < 4 || isValidating}
+            className="flex-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold py-2.5 rounded-xl text-xs transition cursor-pointer flex items-center justify-center gap-1.5"
           >
-            Valider le Code PIN
+            {isValidating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>{isValidating ? 'Vérification serveur...' : 'Valider le Code PIN'}</span>
           </button>
           <button
             onClick={onCancel}
+            disabled={isValidating}
             className="bg-slate-800 hover:bg-slate-700 text-slate-300 py-2.5 px-4 rounded-xl text-xs transition"
           >
             Annuler

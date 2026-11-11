@@ -36,7 +36,10 @@ export default function App() {
   // Modals
   const [isPinModalOpen, setIsPinModalOpen] = useState(false);
   const [pendingCommand, setPendingCommand] = useState('');
-  const [pendingCallback, setPendingCallback] = useState<(() => void) | null>(null);
+  const [pendingConfirmToken, setPendingConfirmToken] = useState<string | undefined>(undefined);
+  const [pendingSubmitPin, setPendingSubmitPin] = useState<
+    ((pin: string) => Promise<{ success: boolean; error?: string }>) | null
+  >(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
   // Execute an automated task step-by-step
@@ -174,18 +177,21 @@ export default function App() {
   };
 
   // PIN request modal
-  const handleRequestPin = (command: string, onApproved: () => void) => {
+  const handleRequestPin = (
+    command: string,
+    confirmToken: string,
+    onSubmit: (pin: string) => Promise<{ success: boolean; error?: string }>
+  ) => {
     setPendingCommand(command);
-    setPendingCallback(() => onApproved);
+    setPendingConfirmToken(confirmToken);
+    setPendingSubmitPin(() => onSubmit);
     setIsPinModalOpen(true);
   };
 
   const handlePinApproved = () => {
     setIsPinModalOpen(false);
-    if (pendingCallback) {
-      pendingCallback();
-      setPendingCallback(null);
-    }
+    setPendingSubmitPin(null);
+    setPendingConfirmToken(undefined);
   };
 
   return (
@@ -253,11 +259,16 @@ export default function App() {
       <PinModal
         isOpen={isPinModalOpen}
         commandText={pendingCommand}
-        expectedPin={approvalPin}
+        confirmToken={pendingConfirmToken}
+        onSubmitPin={
+          pendingSubmitPin ||
+          (async () => ({ success: false, error: 'Gestionnaire de confirmation non configuré.' }))
+        }
         onSuccess={handlePinApproved}
         onCancel={() => {
           setIsPinModalOpen(false);
-          setPendingCallback(null);
+          setPendingSubmitPin(null);
+          setPendingConfirmToken(undefined);
         }}
       />
 
