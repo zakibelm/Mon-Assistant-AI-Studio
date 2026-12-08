@@ -153,7 +153,7 @@ export function generateModernDropInHtml(): string {
     const $ = id => document.getElementById(id);
     const mic = $('mic'), micLabel = $('micLabel'), transcript = $('transcript'), runBtn = $('run'), stopBtn = $('stop'), statusEl = $('status'), intentBox = $('intentBox'), intentText = $('intentText'), tokenInput = $('token'), voiceOn = $('voiceOn'), canvas = $('waveform');
     const TARGET_RATE = 16000;
-    let audioCtx, analyser, micStream, scriptProcessor, pcmData = [], isRecording = false, currentPin = '', confirmToken = '';
+    let audioCtx, analyser, micStream, scriptProcessor, pcmData = [], isRecording = false, isPaused = false, currentPin = '', confirmToken = '';
 
     // Init token from storage
     try { tokenInput.value = sessionStorage.getItem('artemis_token') || ''; } catch(e){}
@@ -169,6 +169,17 @@ export function generateModernDropInHtml(): string {
       if (isJson) h['Content-Type'] = 'application/json';
       if (tokenInput.value) h['Authorization'] = 'Bearer ' + tokenInput.value;
       return h;
+    }
+
+    async function apiFetch(path, options) {
+      const candidates = ['/api/voice' + path, '/api' + path, path];
+      for (const url of candidates) {
+        try {
+          const res = await fetch(url, options);
+          if (res.status !== 404) return res;
+        } catch (e) {}
+      }
+      return fetch(candidates[0], options);
     }
 
     // Audio Visualizer
@@ -216,7 +227,7 @@ export function generateModernDropInHtml(): string {
         source.connect(analyser);
         analyser.connect(scriptProcessor);
         scriptProcessor.connect(audioCtx.destination);
-        let isPaused = false;
+        isPaused = false;
         scriptProcessor.onaudioprocess = e => {
           if (!isRecording || isPaused) return;
           const input = e.inputBuffer.getChannelData(0);
@@ -311,7 +322,7 @@ export function generateModernDropInHtml(): string {
 
     async function uploadAudio(wavBlob) {
       try {
-        const res = await fetch('/api/transcribe', { method: 'POST', headers: getHeaders(false), body: wavBlob });
+        const res = await apiFetch('/transcribe', { method: 'POST', headers: getHeaders(false), body: wavBlob });
         if (!res.ok) throw new Error('Erreur HTTP ' + res.status);
         const data = await res.json();
         transcript.value = data.text || '';
@@ -344,7 +355,7 @@ export function generateModernDropInHtml(): string {
       if (!text) return;
       statusEl.textContent = 'Envoi à Artemis...';
       try {
-        const res = await fetch('/api/execute', { method: 'POST', headers: getHeaders(true), body: JSON.stringify({ text }) });
+        const res = await apiFetch('/execute', { method: 'POST', headers: getHeaders(true), body: JSON.stringify({ text }) });
         const data = await res.json();
         if (data.requires_confirmation) {
           openPinModal(data.confirm_token);
@@ -357,7 +368,7 @@ export function generateModernDropInHtml(): string {
     stopBtn.addEventListener('click', async () => {
       statusEl.textContent = 'Arrêt d\\'urgence envoyé...';
       try {
-        await fetch('/api/stop', { method: 'POST', headers: getHeaders(true) });
+        await apiFetch('/stop', { method: 'POST', headers: getHeaders(true) });
         statusEl.textContent = 'Assistant stoppé immédiatement.';
       } catch(e) {}
     });
@@ -366,7 +377,7 @@ export function generateModernDropInHtml(): string {
       if (!currentPin) return;
       statusEl.textContent = 'Validation du PIN...';
       try {
-        const res = await fetch('/api/confirm', {
+        const res = await apiFetch('/confirm', {
           method: 'POST',
           headers: getHeaders(true),
           body: JSON.stringify({ token: confirmToken, pin: currentPin })

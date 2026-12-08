@@ -17,24 +17,18 @@ import { AuditLogItem } from '../types/assistant';
 interface PolicyEngineProps {
   sensitiveWords: string[];
   setSensitiveWords: (words: string[]) => void;
-  approvalPin: string;
-  setApprovalPin: (pin: string) => void;
   auditLogs: AuditLogItem[];
-  onClearLogs: () => void;
+  onRefreshLogs: () => void;
 }
 
 export const PolicyEngine: React.FC<PolicyEngineProps> = ({
   sensitiveWords,
   setSensitiveWords,
-  approvalPin,
-  setApprovalPin,
   auditLogs,
-  onClearLogs
+  onRefreshLogs
 }) => {
   const [newWord, setNewWord] = useState('');
   const [isProduction, setIsProduction] = useState(true);
-  const [pinLockdown, setPinLockdown] = useState(false);
-  const [pinFailures, setPinFailures] = useState(0);
 
   const handleAddWord = () => {
     if (!newWord.trim()) return;
@@ -58,7 +52,7 @@ export const PolicyEngine: React.FC<PolicyEngineProps> = ({
           <div className="flex items-center justify-between pb-3 border-b border-slate-800">
             <div className="flex items-center space-x-2">
               <ShieldCheck className="w-5 h-5 text-emerald-400" />
-              <h3 className="text-sm font-bold text-white">Profil de Sécurité Démon</h3>
+              <h3 className="text-sm font-bold text-white">Profil de Sécurité Démon & Serveur</h3>
             </div>
             <span className="bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 text-xs px-2.5 py-0.5 rounded-full font-semibold">
               ARTEMIS_ENV=production
@@ -70,7 +64,7 @@ export const PolicyEngine: React.FC<PolicyEngineProps> = ({
               <div>
                 <p className="font-semibold text-slate-200">Mode Production Strict</p>
                 <p className="text-[11px] text-slate-400">
-                  Exige un jeton d'API au démarrage, interdit les connexions non sécurisées et refuse le contournement de confirmation.
+                  Exige un jeton d'API au démarrage, interdit les connexions non sécurisées et refuse tout contournement de confirmation.
                 </p>
               </div>
               <input
@@ -87,23 +81,14 @@ export const PolicyEngine: React.FC<PolicyEngineProps> = ({
                   <KeyRound className="w-4 h-4 text-amber-400" />
                   <span>Code d'Approbation Humain (ARTEMIS_APPROVAL_PIN)</span>
                 </span>
-                <span className="text-[10px] text-slate-500 font-mono">Secret 4-6 chiffres</span>
+                <span className="text-[10px] text-emerald-400 font-mono">Vérification Serveur Strict</span>
               </div>
               <p className="text-[11px] text-slate-400">
-                Seul l'humain connaît ce code. Les actions sensibles (virements, suppression, SMS) l'exigent en plus du jeton d'API.
+                Le code PIN effectif n'est <strong>jamais stocké ni manipulé dans le navigateur</strong> pour prévenir tout vol par script (SEC-04 / SEC-12). Il est provisionné côté serveur via <code>ARTEMIS_APPROVAL_PIN</code>.
               </p>
-              <div className="flex gap-2 pt-1">
-                <input
-                  type="password"
-                  value={approvalPin}
-                  onChange={(e) => setApprovalPin(e.target.value)}
-                  maxLength={6}
-                  placeholder="Ex: 1234"
-                  className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white tracking-widest font-mono outline-none focus:border-blue-500"
-                />
-                <span className="text-[11px] text-slate-500 self-center">
-                  Verrouillage automatique après 5 échecs pendant 60 secondes.
-                </span>
+              <div className="flex items-center justify-between bg-slate-900/60 p-2.5 rounded-lg border border-slate-800 font-mono text-[11px] text-slate-400">
+                <span>Protection anti-brute-force :</span>
+                <span className="text-emerald-300">5 essais max • Verrouillage 60s • HMAC à usage unique</span>
               </div>
             </div>
           </div>
@@ -162,25 +147,26 @@ export const PolicyEngine: React.FC<PolicyEngineProps> = ({
         </div>
       </div>
 
-      {/* Colonne Droite : Journal d'Audit et Événements (6 cols) */}
+      {/* Colonne Droite : Journal d'Audit et Événements (SEC-11) */}
       <div className="lg:col-span-6 flex flex-col space-y-4">
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl flex-1 flex flex-col">
           <div className="flex items-center justify-between pb-3 border-b border-slate-800">
             <div className="flex items-center space-x-2">
               <FileText className="w-4 h-4 text-blue-400" />
-              <h3 className="text-sm font-bold text-white">Journal d'Audit Infalsifiable (Audit Trail)</h3>
+              <h3 className="text-sm font-bold text-white">Journal d'Audit Serveur Immuable</h3>
             </div>
             <button
-              onClick={onClearLogs}
-              className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1"
+              onClick={onRefreshLogs}
+              title="Recharger le journal certifié du serveur"
+              className="text-xs text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 px-2.5 py-1 rounded-lg flex items-center gap-1.5 transition cursor-pointer"
             >
               <RefreshCw className="w-3 h-3" />
-              <span>Effacer</span>
+              <span>Actualiser</span>
             </button>
           </div>
 
           <p className="text-xs text-slate-400 mt-2 mb-3">
-            Chaque ordre reçu par la voix ou le web est horodaté et consigné avec son évaluation d'intention :
+            Chaque action (voix, helper, VLM, arrêt) est horodatée et enregistrée de manière infalsifiable côté serveur avec son IP cliente :
           </p>
 
           <div className="flex-1 overflow-y-auto max-h-[500px] space-y-2.5 pr-1">

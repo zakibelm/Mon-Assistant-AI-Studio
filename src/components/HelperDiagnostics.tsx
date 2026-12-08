@@ -54,7 +54,7 @@ export const HelperDiagnostics: React.FC<HelperDiagnosticsProps> = ({
     setIsPinging(true);
     setPingOutput(null);
     try {
-      const res = await fetch(`/api/helper/ping${helperToken ? `?token=${encodeURIComponent(helperToken)}` : ''}`, {
+      const res = await fetch('/api/helper/ping', {
         headers: helperToken ? { 'X-Artemis-Token': helperToken } : {}
       });
       const data = await res.json();

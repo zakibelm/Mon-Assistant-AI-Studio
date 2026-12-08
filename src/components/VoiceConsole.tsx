@@ -17,7 +17,10 @@ import {
   Loader2,
   Radio,
   Wifi,
-  WifiOff
+  WifiOff,
+  Activity,
+  RefreshCw,
+  Zap
 } from 'lucide-react';
 import {
   IntentResult,
@@ -28,7 +31,8 @@ import {
   detectIntent,
   speakText,
   encodeMonoWav,
-  downsampleBuffer
+  downsampleBuffer,
+  float32ToInt16PCM
 } from '../utils/audioEngine';
 
 interface VoiceConsoleProps {
@@ -57,6 +61,10 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
   setTtsEnabled
 }) => {
   const [transcript, setTranscript] = useState('');
+  const [interimTranscript, setInterimTranscript] = useState('');
+  const [wsStatus, setWsStatus] = useState<'connected' | 'connecting' | 'disconnected' | 'streaming'>('disconnected');
+  const [wsError, setWsError] = useState<string | null>(null);
+  const [streamStats, setStreamStats] = useState<{ framesSent: number; bytesSent: number }>({ framesSent: 0, bytesSent: 0 });
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [recordingDuration, setRecordingDuration] = useState(0);
@@ -96,6 +104,7 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
   const isRecordingRef = useRef(false);
   const isPausedRef = useRef(false);
   const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
 
   // Save token to localStorage
   useEffect(() => {
@@ -109,6 +118,88 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
     isRecordingRef.current = isRecording;
     isPausedRef.current = isPaused;
   }, [isRecording, isPaused]);
+
+  // Connect to real WebSocket stream (proxied via /api/voice/stream to ws://127.0.0.1:8765/ws/transcribe)
+  const connectWebSocket = () => {
+    if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    setWsStatus('connecting');
+    setWsError(null);
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/api/voice/stream${bearerToken ? `?token=${encodeURIComponent(bearerToken)}` : ''}`;
+
+    try {
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        setWsStatus(isRecordingRef.current ? 'streaming' : 'connected');
+        setWsError(null);
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          if (typeof event.data === 'string') {
+            const data = JSON.parse(event.data);
+            if (data.type === 'status') {
+              if (data.connected === false) {
+                setWsStatus('disconnected');
+                setWsError(data.error || 'Démon déconnecté');
+              } else if (data.connected === true) {
+                setWsStatus(isRecordingRef.current ? 'streaming' : 'connected');
+                setWsError(null);
+              }
+            } else if (data.type === 'partial' || data.is_final === false) {
+              const partialText = data.text || '';
+              setInterimTranscript(partialText);
+            } else if (data.type === 'final' || data.is_final === true || data.done) {
+              const finalText = (data.text || '').trim();
+              if (finalText) {
+                setTranscript((prev) => (prev ? `${prev} ${finalText}` : finalText).trim());
+                setInterimTranscript('');
+              }
+            } else if (data.text) {
+              const incoming = (data.text || '').trim();
+              if (incoming) {
+                setTranscript(incoming);
+                setInterimTranscript('');
+              }
+            }
+          }
+        } catch {
+          if (typeof event.data === 'string' && event.data.trim()) {
+            setTranscript((prev) => (prev ? `${prev} ${event.data.trim()}` : event.data.trim()));
+            setInterimTranscript('');
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        setWsStatus('disconnected');
+        setWsError('Erreur de liaison WebSocket avec le démon Artemis');
+      };
+
+      ws.onclose = () => {
+        setWsStatus('disconnected');
+      };
+    } catch (err: any) {
+      setWsStatus('disconnected');
+      setWsError(err.message);
+    }
+  };
+
+  useEffect(() => {
+    connectWebSocket();
+    return () => {
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+    };
+  }, [bearerToken]);
 
   // Poll real daemon health on mount & every 6 seconds
   const checkHealth = async () => {
@@ -152,15 +243,16 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
     return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
 
-  // Evaluate intent whenever transcript changes
+  // Evaluate intent whenever transcript or interimTranscript changes
   useEffect(() => {
-    if (!transcript.trim()) {
+    const activeText = transcript.trim() || interimTranscript.trim();
+    if (!activeText) {
       setIntent(null);
       return;
     }
-    const res = detectIntent(transcript, sensitiveWords);
+    const res = detectIntent(activeText, sensitiveWords);
     setIntent(res);
-  }, [transcript, sensitiveWords]);
+  }, [transcript, interimTranscript, sensitiveWords]);
 
   // Audio Canvas visualizer loop
   useEffect(() => {
@@ -226,13 +318,20 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
     };
   }, [isRecording, isPaused]);
 
-  // Start real Web Audio recording
+  // Start real Web Audio recording & live streaming over WebSocket
   const startRecording = async () => {
     if (isRecording) return;
     pcmChunksRef.current = [];
     setRecordingDuration(0);
     setIsPaused(false);
-    setStatusMessage('Écoute en cours... Parlez clairement.');
+    setStreamStats({ framesSent: 0, bytesSent: 0 });
+    setInterimTranscript('');
+    setStatusMessage('Streaming micro en temps réel vers Faster-Whisper (WebSocket 16 kHz)...');
+
+    // Ensure WebSocket is open
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      connectWebSocket();
+    }
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -251,12 +350,25 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
       analyser.fftSize = 512;
       analyserRef.current = analyser;
 
-      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      // 2048 samples = ~46ms chunks at 44.1kHz, ideal for low-latency streaming
+      const processor = audioCtx.createScriptProcessor(2048, 1, 1);
       processor.onaudioprocess = (e) => {
         if (!isRecordingRef.current || isPausedRef.current) return;
         const channelData = e.inputBuffer.getChannelData(0);
         for (let i = 0; i < channelData.length; i++) {
           pcmChunksRef.current.push(channelData[i]);
+        }
+
+        // Downsample to 16kHz and convert to 16-bit PCM for real-time WebSocket streaming
+        const resampled = downsampleBuffer(channelData, audioCtx.sampleRate, 16000);
+        const pcm16 = float32ToInt16PCM(resampled);
+
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(pcm16.buffer as unknown as ArrayBuffer);
+          setStreamStats((prev) => ({
+            framesSent: prev.framesSent + pcm16.length,
+            bytesSent: prev.bytesSent + pcm16.byteLength
+          }));
         }
       };
 
@@ -265,6 +377,20 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
       processor.connect(audioCtx.destination);
 
       setIsRecording(true);
+      setWsStatus('streaming');
+
+      // Send initial handshake if WS is already open
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            action: 'start',
+            format: 'pcm_s16le',
+            sampleRate: 16000,
+            channels: 1,
+            language: 'fr'
+          })
+        );
+      }
     } catch (err: any) {
       setStatusMessage(`Microphone inaccessible : ${err.message}`);
     }
@@ -277,6 +403,7 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
         audioContextRef.current.resume().catch(() => {});
       }
       setIsPaused(false);
+      setWsStatus('streaming');
       setStatusMessage('Écoute reprise...');
     } else {
       if (audioContextRef.current && audioContextRef.current.state === 'running') {
@@ -284,6 +411,7 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
       }
       setIsPaused(true);
       setAudioLevel(0);
+      setWsStatus('connected');
       setStatusMessage('Enregistrement en pause.');
     }
   };
@@ -303,10 +431,15 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
       audioContextRef.current = null;
     }
     pcmChunksRef.current = [];
+
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ action: 'cancel' }));
+      setWsStatus('connected');
+    }
     setStatusMessage('Enregistrement annulé.');
   };
 
-  // Stop recording & send real 16kHz WAV to Whisper (/api/voice/transcribe)
+  // Stop recording & finalize transcription
   const stopRecording = async () => {
     if (!isRecording) return;
     setIsRecording(false);
@@ -323,18 +456,41 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
       audioContextRef.current = null;
     }
 
+    // Flush and signal stop on WebSocket
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ action: 'stop' }));
+      setWsStatus('connected');
+    }
+
+    // If interim text is present, merge it into transcript
+    if (interimTranscript.trim() && !transcript.trim()) {
+      setTranscript(interimTranscript.trim());
+      setInterimTranscript('');
+      setStatusMessage('Transcription en direct validée.');
+      return;
+    }
+
     if (pcmChunksRef.current.length < 1200) {
       setStatusMessage('Enregistrement trop court (moins de 0,5s). Veuillez parler plus longtemps.');
       return;
     }
 
+    // If transcript was already filled via WebSocket streaming, we are all set!
+    if (transcript.trim()) {
+      setStatusMessage('Flux Whisper finalisé avec succès. Prêt pour exécution.');
+      if (ttsEnabled) {
+        speakText(`J'ai compris : ${transcript.trim()}`);
+      }
+      return;
+    }
+
+    // Fallback: If daemon only accepts full WAV POST or stream was delayed
     const rawSamples = new Float32Array(pcmChunksRef.current);
     const resampled = downsampleBuffer(rawSamples, 44100, 16000);
     const wavBlob = encodeMonoWav(resampled, 16000);
 
-    // Send real WAV to server without fabricating mock text
     setIsTranscribing(true);
-    setStatusMessage('Envoi du flux 16 kHz mono vers Faster-Whisper...');
+    setStatusMessage('Validation du segment audio complet auprès de Whisper...');
 
     try {
       const res = await fetch('/api/voice/transcribe', {
@@ -350,7 +506,7 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
         const data = await res.json();
         if (data.text && data.text.trim()) {
           setTranscript(data.text.trim());
-          setStatusMessage('Transcription Whisper réussie. Prêt pour exécution.');
+          setStatusMessage('Transcription Whisper validée. Prêt pour exécution.');
           if (ttsEnabled) {
             speakText(`J'ai compris : ${data.text.trim()}`);
           }
@@ -656,33 +812,126 @@ export const VoiceConsole: React.FC<VoiceConsoleProps> = ({
           </div>
         </div>
 
-        {/* Card Transcription & Intent */}
+        {/* Card Transcription Temps Réel Whisper (WebSocket Live Stream) */}
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl flex flex-col space-y-4">
-          <div className="flex items-center justify-between">
-            <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-blue-400" />
-              <span>Commande transcrite (Modifiable avant exécution sur Android)</span>
-            </label>
-            {transcript && (
-              <button
-                onClick={() => setTranscript('')}
-                className="text-xs text-slate-500 hover:text-slate-300 flex items-center gap-1"
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center space-x-2">
+              <Sparkles className="w-4 h-4 text-cyan-400" />
+              <h3 className="text-sm font-bold text-white">Transcription Whisper en Temps Réel</h3>
+            </div>
+
+            <div className="flex items-center space-x-2">
+              {/* Live WebSocket Status Badge */}
+              <div
+                className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono border transition-all ${
+                  isRecording && wsStatus === 'streaming'
+                    ? 'bg-rose-500/20 text-rose-300 border-rose-500/40 animate-pulse'
+                    : wsStatus === 'connected'
+                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                    : wsStatus === 'connecting'
+                    ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                    : 'bg-red-500/10 text-red-300 border-red-500/30'
+                }`}
               >
-                <RotateCcw className="w-3 h-3" />
-                <span>Effacer</span>
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    isRecording
+                      ? 'bg-rose-400 animate-ping'
+                      : wsStatus === 'connected'
+                      ? 'bg-emerald-400'
+                      : wsStatus === 'connecting'
+                      ? 'bg-amber-400'
+                      : 'bg-red-500'
+                  }`}
+                ></span>
+                <span>
+                  {isRecording
+                    ? 'STREAMING LIVE 16 kHz'
+                    : wsStatus === 'connected'
+                    ? 'WEBSOCKET CONNECTÉ'
+                    : wsStatus === 'connecting'
+                    ? 'CONNEXION...'
+                    : 'HORS LIGNE'}
+                </span>
+              </div>
+
+              <button
+                onClick={connectWebSocket}
+                title="Reconnecter le flux WebSocket"
+                className="text-slate-400 hover:text-white p-1 rounded hover:bg-slate-800 transition cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
               </button>
-            )}
+
+              {(transcript || interimTranscript) && (
+                <button
+                  onClick={() => {
+                    setTranscript('');
+                    setInterimTranscript('');
+                  }}
+                  className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Effacer</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="relative">
-            <textarea
-              rows={3}
-              value={transcript}
-              onChange={(e) => setTranscript(e.target.value)}
-              placeholder="La transcription exacte renvoyée par Whisper apparaîtra ici. Vous pouvez aussi taper votre commande au clavier..."
-              className="w-full bg-slate-950 border border-slate-800 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 rounded-xl p-3.5 text-sm text-slate-100 placeholder-slate-600 outline-none resize-none font-sans"
-            />
+          {/* Live Streaming Transcript Monitor (Sans saisie manuelle) */}
+          <div className="relative min-h-[120px] bg-slate-950 border border-slate-800 rounded-xl p-4 flex flex-col justify-between shadow-inner">
+            <div className="text-sm font-sans leading-relaxed select-text">
+              {transcript || interimTranscript ? (
+                <div>
+                  {transcript && <span className="text-white font-semibold">{transcript} </span>}
+                  {interimTranscript && (
+                    <span className="text-cyan-300 italic font-medium">{interimTranscript}</span>
+                  )}
+                  {isRecording && (
+                    <span className="inline-block w-2 h-4 bg-cyan-400 ml-1.5 animate-pulse align-middle" />
+                  )}
+                </div>
+              ) : (
+                <div className="text-slate-500 text-xs italic flex flex-col items-center justify-center py-5 space-y-1.5">
+                  <Activity className="w-5 h-5 text-slate-600 mb-0.5" />
+                  <span className="text-slate-400 font-medium">Flux audio en attente de dictée.</span>
+                  <span className="text-[11px] text-slate-600">
+                    Cliquez sur « PARLER » pour streamer votre voix en continu. Les mots transcrits par Whisper s'afficheront ici en direct.
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Stream Telemetry Bar */}
+            <div className="mt-3 pt-2.5 border-t border-slate-900 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-500">
+              <div className="flex items-center gap-2.5">
+                <span className="flex items-center gap-1 text-slate-400">
+                  <Zap className="w-3 h-3 text-cyan-400" />
+                  <span>Échantillons: {streamStats.framesSent.toLocaleString()}</span>
+                </span>
+                <span>•</span>
+                <span>Flux: {(streamStats.bytesSent / 1024).toFixed(1)} Ko</span>
+              </div>
+              <span className="text-slate-500">
+                16 kHz PCM Mono → ws://127.0.0.1:8765/ws/transcribe
+              </span>
+            </div>
           </div>
+
+          {wsStatus === 'disconnected' && wsError && (
+            <div className="p-2.5 rounded-xl bg-red-950/20 border border-red-500/30 text-xs text-red-300 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <WifiOff className="w-4 h-4 text-red-400 shrink-0" />
+                <span>{wsError}</span>
+              </div>
+              <button
+                onClick={connectWebSocket}
+                className="text-[11px] font-semibold text-red-200 underline hover:text-white ml-2 cursor-pointer"
+              >
+                Réessayer
+              </button>
+            </div>
+          )}
 
           {/* Intent Assessment Banner */}
           {intent && (

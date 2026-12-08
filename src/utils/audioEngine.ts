@@ -141,6 +141,15 @@ export function downsampleBuffer(buffer: Float32Array, inRate: number, outRate =
   return result;
 }
 
+export function float32ToInt16PCM(samples: Float32Array): Int16Array {
+  const pcm = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return pcm;
+}
+
 // Browser TTS helper with French voice priority
 export function speakText(text: string, onEnd?: () => void): void {
   if (typeof window === 'undefined' || !window.speechSynthesis) {

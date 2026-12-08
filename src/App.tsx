@@ -29,9 +29,34 @@ export default function App() {
   const [taskStatus, setTaskStatus] = useState<TaskStatus>('idle');
   const [executionSteps, setExecutionSteps] = useState<ExecutionStep[]>([]);
   const [sensitiveWords, setSensitiveWords] = useState<string[]>(DEFAULT_SENSITIVE_WORDS);
-  const [approvalPin, setApprovalPin] = useState('1234');
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>(INITIAL_AUDIT_LOGS);
   const [ttsEnabled, setTtsEnabled] = useState(true);
+
+  // Fetch real server audit logs (SEC-11)
+  const refreshAuditLogs = async () => {
+    try {
+      const res = await fetch('/api/audit/logs');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.logs)) {
+          const mapped: AuditLogItem[] = data.logs.map((l: any) => ({
+            id: l.id,
+            timestamp: new Date(l.timestamp).toLocaleTimeString('fr-FR'),
+            commandText: l.detail,
+            intent: l.isSensitive ? 'sensitive' : 'safe',
+            status: l.status,
+            executedStepsCount: 1,
+            ipOrOrigin: l.clientIp || '127.0.0.1'
+          }));
+          setAuditLogs(mapped);
+        }
+      }
+    } catch {}
+  };
+
+  React.useEffect(() => {
+    refreshAuditLogs();
+  }, [taskStatus]);
 
   // Modals
   const [isPinModalOpen, setIsPinModalOpen] = useState(false);
@@ -42,138 +67,245 @@ export default function App() {
   >(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
-  // Execute an automated task step-by-step
-  const handleExecutePlan = (command: string, intent: IntentResult) => {
+  // Execute real automated task on Artemis without faking or hardcoding (RT-06)
+  const handleExecutePlan = async (command: string, intent: IntentResult) => {
     setTaskStatus('executing');
     const now = new Date().toLocaleTimeString('fr-FR');
+    const stepId = `step-${Date.now()}`;
 
-    const newSteps: ExecutionStep[] = [
+    setExecutionSteps([
       {
-        id: `step-${Date.now()}-1`,
+        id: stepId,
         time: now,
-        type: 'read',
-        detail: 'Inspection de l’arbre d’accessibilité via /snapshot (com.artemis.helper)',
-        status: 'running',
-        durationMs: 24
+        type: 'decision',
+        detail: `Transmission de l'ordre réel à Artemis : "${command.slice(0, 40)}..."`,
+        status: 'running'
       }
-    ];
-    setExecutionSteps(newSteps);
+    ]);
 
     if (ttsEnabled) {
       speakText(`Exécution en cours : ${command}`);
     }
 
-    // Step 2 : Finding target node
-    setTimeout(() => {
-      setExecutionSteps((prev) => [
-        { ...prev[0], status: 'success' },
-        {
-          id: `step-${Date.now()}-2`,
-          time: new Date().toLocaleTimeString('fr-FR'),
-          type: 'decision',
-          detail: `Localisation de la vue cible correspondant à "${command.slice(0, 30)}..."`,
-          status: 'running',
-          durationMs: 45
-        }
-      ]);
-    }, 600);
+    try {
+      const token = typeof window !== 'undefined' ? localStorage.getItem('artemis_bearer_token') || '' : '';
+      const res = await fetch('/api/voice/execute', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({ goal: command })
+      });
 
-    // Step 3 : Injecting gesture
-    setTimeout(() => {
-      const isSettings = command.toLowerCase().includes('param');
-      const coords: [number, number] = isSettings ? [672, 310] : [640, 480];
+      const data = await res.json();
 
-      setExecutionSteps((prev) => [
-        prev[0],
-        { ...prev[1], status: 'success' },
-        {
-          id: `step-${Date.now()}-3`,
-          time: new Date().toLocaleTimeString('fr-FR'),
-          type: 'tap',
-          coords,
-          detail: `Injection du geste tap aux coordonnées (${coords[0]}, ${coords[1]}) via GestureController`,
-          status: 'running',
-          durationMs: 60
-        }
-      ]);
-    }, 1300);
+      // Case 1: Sensitive action requiring PIN approval (server-authoritative)
+      if (res.status === 409 && data.confirm_token) {
+        setTaskStatus('idle');
+        setExecutionSteps((prev) => [
+          {
+            ...prev[0],
+            status: 'failed',
+            detail: `Ordre sensible bloqué par le serveur. Approbation PIN requise.`
+          }
+        ]);
 
-    // Step 4 : Completed
-    setTimeout(() => {
-      setExecutionSteps((prev) => [
-        prev[0],
-        prev[1],
-        { ...prev[2], status: 'success' },
-        {
-          id: `step-${Date.now()}-4`,
-          time: new Date().toLocaleTimeString('fr-FR'),
-          type: 'read',
-          detail: 'Vérification de l’état final de l’écran : action terminée avec succès.',
-          status: 'success',
-          durationMs: 22
-        }
-      ]);
-      setTaskStatus('completed');
-
-      if (ttsEnabled) {
-        speakText('Action terminée avec succès sur votre téléphone.');
+        handleRequestPin(command, data.confirm_token, async (enteredPin: string) => {
+          const confirmRes = await fetch('/api/voice/execute', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { Authorization: `Bearer ${token}` } : {})
+            },
+            body: JSON.stringify({
+              goal: command,
+              confirm_token: data.confirm_token,
+              approval_pin: enteredPin
+            })
+          });
+          const confirmData = await confirmRes.json();
+          if (confirmRes.ok && confirmData.task_id) {
+            pollTaskCompletion(confirmData.task_id, command);
+            return { success: true };
+          }
+          return {
+            success: false,
+            error: confirmData.error === 'invalid_pin'
+              ? 'Code PIN incorrect (vérifié côté serveur).'
+              : confirmData.error === 'too_many_attempts'
+              ? 'Trop d’échecs. Verrouillage serveur 60s.'
+              : confirmData.error || 'Confirmation refusée.'
+          };
+        });
+        return;
       }
 
-      // Add to audit trail
-      const auditEntry: AuditLogItem = {
-        id: `audit-${Date.now()}`,
-        timestamp: new Date().toLocaleTimeString('fr-FR'),
-        commandText: command,
-        intent: intent.kind,
-        status: intent.requiresPin ? 'confirmed_by_pin' : 'allowed',
-        executedStepsCount: 4,
-        ipOrOrigin: '127.0.0.1 (Web PTT)'
-      };
-      setAuditLogs((prev) => [auditEntry, ...prev]);
-    }, 2100);
+      // Case 2: Direct Task started
+      if (res.ok && data.task_id) {
+        pollTaskCompletion(data.task_id, command);
+      } else {
+        setTaskStatus('failed');
+        setExecutionSteps((prev) => [
+          {
+            ...prev[0],
+            status: 'failed',
+            detail: `Échec d'exécution Artemis: ${data.error || 'Refusé par le démon'}`
+          }
+        ]);
+      }
+    } catch (err: any) {
+      setTaskStatus('failed');
+      setExecutionSteps((prev) => [
+        {
+          ...prev[0],
+          status: 'failed',
+          detail: `Démon Artemis injoignable (127.0.0.1:8765): ${err.message}`
+        }
+      ]);
+    }
   };
 
-  // Emergency stop handler
-  const handleEmergencyStop = () => {
+  const pollTaskCompletion = (taskId: string, command: string) => {
+    setExecutionSteps((prev) => [
+      {
+        ...prev[0],
+        status: 'running',
+        detail: `Tâche active sur le téléphone (ID: ${taskId}). Attente confirmation appareil...`
+      }
+    ]);
+
+    const token = typeof window !== 'undefined' ? localStorage.getItem('artemis_bearer_token') || '' : '';
+    const pollInterval = setInterval(async () => {
+      try {
+        const res = await fetch(`/api/voice/task?id=${encodeURIComponent(taskId)}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {}
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.done) {
+            clearInterval(pollInterval);
+            setTaskStatus('completed');
+            setExecutionSteps((prev) => [
+              {
+                ...prev[0],
+                status: 'success',
+                detail: `Action terminée et attestée avec succès par l'appareil (Tâche ${taskId})`
+              }
+            ]);
+            if (ttsEnabled) {
+              speakText('Action terminée avec succès sur votre téléphone.');
+            }
+            refreshAuditLogs();
+          }
+        }
+      } catch {
+        // Continue polling until timeout
+      }
+    }, 1000);
+
+    setTimeout(() => {
+      clearInterval(pollInterval);
+    }, 45000);
+  };
+
+  // Emergency stop handler (SEC-08 & RT-07)
+  const handleEmergencyStop = async () => {
     setTaskStatus('stopped');
     if (typeof window !== 'undefined' && window.speechSynthesis) {
       window.speechSynthesis.cancel();
     }
 
-    setExecutionSteps((prev) => [
-      ...prev.map((s) => (s.status === 'running' ? { ...s, status: 'failed' as const } : s)),
-      {
-        id: `stop-${Date.now()}`,
-        time: new Date().toLocaleTimeString('fr-FR'),
-        type: 'decision',
-        detail: '🛑 ARRÊT D’URGENCE : Processus et synthèse vocale interrompus instantanément.',
-        status: 'failed'
-      }
-    ]);
+    try {
+      const token = typeof window !== 'undefined' ? localStorage.getItem('artemis_bearer_token') || '' : '';
+      const res = await fetch('/api/voice/stop', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({})
+      });
 
-    const auditEntry: AuditLogItem = {
-      id: `audit-${Date.now()}`,
-      timestamp: new Date().toLocaleTimeString('fr-FR'),
-      commandText: 'Commande STOP immédiat',
-      intent: 'stop',
-      status: 'stopped',
-      executedStepsCount: 0,
-      ipOrOrigin: '127.0.0.1 (Bouton Stop)'
-    };
-    setAuditLogs((prev) => [auditEntry, ...prev]);
+      const data = await res.json().catch(() => ({}));
+
+      setExecutionSteps((prev) => [
+        ...prev.map((s) => (s.status === 'running' ? { ...s, status: 'failed' as const } : s)),
+        {
+          id: `stop-${Date.now()}`,
+          time: new Date().toLocaleTimeString('fr-FR'),
+          type: 'decision',
+          detail: res.ok && data.verifiedStopped
+            ? '🛑 ARRÊT D’URGENCE : Confirmé par le démon Artemis et interrompu instantanément.'
+            : `⚠️ ARRÊT D’URGENCE : Statut incertain renvoyé par le démon (${data.error || 'non joignable'}).`,
+          status: res.ok ? ('failed' as const) : ('failed' as const)
+        }
+      ]);
+    } catch (err: any) {
+      setExecutionSteps((prev) => [
+        {
+          id: `stop-${Date.now()}`,
+          time: new Date().toLocaleTimeString('fr-FR'),
+          type: 'decision',
+          detail: `🛑 ARRÊT D’URGENCE : Signal envoyé (erreur réseau: ${err.message})`,
+          status: 'failed' as const
+        }
+      ]);
+    }
+
+    refreshAuditLogs();
   };
 
-  // Direct manual gesture handler
-  const handleSendGesture = (type: string, detail: string) => {
-    const step: ExecutionStep = {
-      id: `man-${Date.now()}`,
+  // Direct manual gesture handler with real verification (RT-06)
+  const handleSendGesture = async (type: string, detail: string, payload?: Record<string, any>) => {
+    const stepId = `man-${Date.now()}`;
+    const initialStep: ExecutionStep = {
+      id: stepId,
       time: new Date().toLocaleTimeString('fr-FR'),
       type: type === 'tap' ? 'tap' : type === 'swipe' ? 'swipe' : type === 'type' ? 'type' : 'key',
-      detail: `${detail} exécuté via ArtemisAccessibilityHelper`,
-      status: 'success',
-      durationMs: 24
+      detail: `${detail} — Envoi au Helper...`,
+      status: 'running'
     };
-    setExecutionSteps((prev) => [step, ...prev.slice(0, 5)]);
+    setExecutionSteps((prev) => [initialStep, ...prev.slice(0, 5)]);
+
+    const helperToken = typeof window !== 'undefined' ? localStorage.getItem('artemis_helper_token') || '' : '';
+    try {
+      const res = await fetch('/api/helper/action', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(helperToken ? { 'X-Artemis-Token': helperToken } : {})
+        },
+        body: JSON.stringify(payload || { cmd: type })
+      });
+
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setExecutionSteps((prev) =>
+          prev.map((s) =>
+            s.id === stepId
+              ? { ...s, status: 'success', detail: `${detail} — Confirmé par le Helper Android (200 OK)` }
+              : s
+          )
+        );
+      } else {
+        setExecutionSteps((prev) =>
+          prev.map((s) =>
+            s.id === stepId
+              ? { ...s, status: 'failed', detail: `${detail} — Échec Helper: ${data.message || data.error || 'Erreur'}` }
+              : s
+          )
+        );
+      }
+    } catch (err: any) {
+      setExecutionSteps((prev) =>
+        prev.map((s) =>
+          s.id === stepId
+            ? { ...s, status: 'failed', detail: `${detail} — Helper déconnecté (${err.message})` }
+            : s
+        )
+      );
+    }
   };
 
   // PIN request modal
@@ -234,10 +366,8 @@ export default function App() {
           <PolicyEngine
             sensitiveWords={sensitiveWords}
             setSensitiveWords={setSensitiveWords}
-            approvalPin={approvalPin}
-            setApprovalPin={setApprovalPin}
             auditLogs={auditLogs}
-            onClearLogs={() => setAuditLogs([])}
+            onRefreshLogs={refreshAuditLogs}
           />
         )}
 
